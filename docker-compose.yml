@@ -1,0 +1,18 @@
+services:
+  stocksetu-wa-bridge:
+    build: .
+    container_name: stocksetu-wa-bridge
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    shm_size: "1gb"
+    environment:
+      PORT: "3001"
+      HOST: "0.0.0.0"
+      DATA_DIR: "/data"
+      PUPPETEER_EXECUTABLE_PATH: "/usr/bin/chromium"
+      USE_BUNDLED_WA_SNAPSHOT: "0"
+      ALLOWED_ORIGINS: "https://stocksetunew.netlify.app"
+      WA_BRIDGE_SECRET: "CHANGE_ME_TO_A_STRONG_SECRET"
+    volumes:
+      - ./data:/data
