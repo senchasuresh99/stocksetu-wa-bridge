@@ -637,7 +637,7 @@ function cleanupStaleBrowserLocks(forceKill = false) {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          "Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe' -or $_.Name -eq 'brave.exe') -and $_.CommandLine -like '*StockSetu*wwebjs_auth*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+          "Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'chrome.exe' -or $_.Name -eq 'msedge.exe' -or $_.Name -eq 'brave.exe') -and ($_.CommandLine -like '*wwebjs_auth*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
         ],
         {
           stdio: 'ignore',
@@ -1302,6 +1302,78 @@ app.get('/status', (_req, res) => {
   res.json(bridgeState);
 });
 
+// Standalone Quick QR Page (open on any laptop/second phone to link in 5s if WhatsApp rate-limits 8-digit pairing)
+app.get('/qr-page', (req, res) => {
+  const qsSecret = String(req.query?.secret || '').trim();
+  const statusUrl = qsSecret ? `/status?secret=${encodeURIComponent(qsSecret)}` : '/status';
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>StockSetu WhatsApp Quick QR</title>
+  <style>
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:#0f172a; color:#f8fafc; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px; box-sizing:border-box; }
+    .card { background:#ffffff; color:#0f172a; border-radius:20px; max-width:380px; width:100%; padding:24px; text-align:center; box-shadow:0 20px 50px rgba(0,0,0,0.35); }
+    h1 { margin:0 0 6px; font-size:18px; }
+    .sub { margin:0 0 18px; font-size:12px; color:#64748b; }
+    .box { width:240px; height:240px; margin:0 auto 14px; border:1px solid #e2e8f0; border-radius:14px; display:flex; align-items:center; justify-content:center; background:#f8fafc; overflow:hidden; }
+    .box img { width:224px; height:224px; object-fit:contain; }
+    .pill { display:inline-block; padding:6px 12px; border-radius:999px; font-size:12px; font-weight:700; background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; }
+    .pill.warn { background:#fffbeb; color:#b45309; border-color:#fde68a; }
+    .pill.err { background:#fef2f2; color:#b91c1c; border-color:#fecaca; }
+    .steps { text-align:left; font-size:12px; color:#334155; margin-top:16px; line-height:1.6; background:#f8fafc; padding:12px 14px; border-radius:12px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>StockSetu WhatsApp QR</h1>
+    <p class="sub">Scan from your phone&apos;s WhatsApp &rarr; Linked Devices</p>
+    <div class="box" id="qrBox"><span style="font-size:12px;color:#64748b;">Loading live QR...</span></div>
+    <div class="pill warn" id="statusPill">Connecting...</div>
+    <div class="steps">
+      1. Open <b>WhatsApp</b> on your phone<br/>
+      2. Tap <b>Menu / Settings &rarr; Linked Devices</b><br/>
+      3. Tap <b>Link a device</b> and scan this QR code
+    </div>
+  </div>
+  <script>
+    const STATUS_URL = ${JSON.stringify(statusUrl)};
+    async function poll() {
+      try {
+        const r = await fetch(STATUS_URL, { cache: 'no-store' });
+        const d = await r.json();
+        const box = document.getElementById('qrBox');
+        const pill = document.getElementById('statusPill');
+        if (d.status === 'ready') {
+          box.innerHTML = '<div style="padding:16px;color:#047857;font-weight:800;font-size:15px;">&#10004; Linked!<br/><span style="font-size:12px;font-weight:600;color:#334155;">+' + (d.connectedPhone || '') + '</span></div>';
+          pill.className = 'pill';
+          pill.textContent = 'Connected — you can close this tab';
+        } else if (d.status === 'qr' && d.qrDataUrl) {
+          box.innerHTML = '<img src="' + d.qrDataUrl + '" alt="WhatsApp QR" />';
+          pill.className = 'pill';
+          pill.textContent = 'QR Ready — Scan Now';
+        } else if (d.status === 'error') {
+          box.innerHTML = '<div style="padding:14px;color:#b91c1c;font-size:12px;">' + (d.error || 'Bridge error') + '</div>';
+          pill.className = 'pill err';
+          pill.textContent = 'Bridge Error';
+        } else {
+          box.innerHTML = '<div style="padding:14px;color:#475569;font-size:12px;">' + (d.progressText || 'Starting WhatsApp Web...') + '</div>';
+          pill.className = 'pill warn';
+          pill.textContent = d.progressText || 'Initializing...';
+        }
+      } catch (e) {
+        document.getElementById('statusPill').textContent = 'Waiting for bridge...';
+      }
+    }
+    poll();
+    setInterval(poll, 2000);
+  </script>
+</body>
+</html>`);
+});
+
 // ==========================================
 // WA BOT ROUTES (Synced by StockSetu App.jsx)
 // ==========================================
@@ -1576,9 +1648,114 @@ app.post('/restart', (_req, res) => {
 });
 
 // ==========================================
-// LINK WITH PHONE NUMBER (8-DIGIT PAIRING CODE — SINGLE-PHONE LOGIN)
+// LINK WITH PHONE NUMBER (8-DIGIT PAIRING CODE — SINGLE-SHOT, ZERO BROWSER RESTART)
 // ==========================================
+let pairingInFlight = false;
+
+async function requestSingleShotPairingCode(normalizedPhone) {
+  if (!isWhatsAppPageAlive()) {
+    return { ok: false, status: 503, error: 'WhatsApp Web browser is still starting. Wait 10 seconds and try again.' };
+  }
+
+  // Plain JS string for 100% pkg bytecode compatibility — unwraps minified WhatsApp errors (like "t" = 429 rate-overlimit)
+  // AND calls startAltLinkingFlow ONCE with NO setInterval loop (avoids wwebjs #3763 permanent 429 ban!)
+  const evalScript = `(async () => {
+    const phone = ${JSON.stringify(String(normalizedPhone))};
+    function describeErr(err) {
+      if (!err) return { summary: 'Unknown error', code: null, rateLimited: false, raw: '' };
+      const seen = new WeakSet();
+      const dump = (val, depth = 0) => {
+        if (val === null || val === undefined) return val;
+        if (typeof val !== 'object') return val;
+        if (depth > 3 || seen.has(val)) return '[Object]';
+        seen.add(val);
+        const out = {};
+        try {
+          for (const k of Object.getOwnPropertyNames(val)) {
+            if (k === 'stack') continue;
+            try { out[k] = dump(val[k], depth + 1); } catch {}
+          }
+        } catch {}
+        return out;
+      };
+      const dumped = dump(err);
+      let raw = '';
+      try { raw = JSON.stringify(dumped); } catch { raw = String(err); }
+      const lower = (raw + ' ' + String(err?.message || '') + ' ' + String(err)).toLowerCase();
+      const rateLimited =
+        lower.includes('rate-overlimit') ||
+        lower.includes('rateoverlimit') ||
+        lower.includes('429') ||
+        lower.includes('too many') ||
+        lower.includes('throttl') ||
+        lower.includes('companionhelloerror');
+      const codeMatch = raw.match(/"code"\\s*:\\s*(\\d+)/);
+      return {
+        summary: String(err?.message || err?.name || err || 'Unknown error'),
+        code: codeMatch ? Number(codeMatch[1]) : null,
+        rateLimited,
+        raw: raw.slice(0, 500)
+      };
+    }
+
+    try {
+      const safeReq = (name) => {
+        try { return typeof window.require === 'function' ? window.require(name) : null; } catch { return null; }
+      };
+      const authUtils = window.AuthStore && window.AuthStore.PairingCodeLinkUtils;
+      const altApi = safeReq('WAWebAltDeviceLinkingApi');
+      const linkFlowMod = safeReq('WAWebLinkDeviceWithPhoneNumber');
+      const pairingTypeMod = safeReq('WAWebPairingType') || safeReq('WAWebAltDeviceLinkingSession') || authUtils || altApi;
+
+      const startFn =
+        (altApi && typeof altApi.startAltLinkingFlow === 'function' && altApi.startAltLinkingFlow.bind(altApi)) ||
+        (authUtils && typeof authUtils.startAltLinkingFlow === 'function' && authUtils.startAltLinkingFlow.bind(authUtils)) ||
+        (linkFlowMod && typeof linkFlowMod.startAltLinkingFlow === 'function' && linkFlowMod.startAltLinkingFlow.bind(linkFlowMod));
+
+      if (!startFn) {
+        return { ok: false, missingAuthStore: true, summary: 'WAWebAltDeviceLinkingApi.startAltLinkingFlow not ready yet' };
+      }
+
+      for (const m of [authUtils, altApi, pairingTypeMod, linkFlowMod]) {
+        if (m && typeof m.setPairingType === 'function') {
+          try { m.setPairingType('ALT_DEVICE_LINKING'); break; } catch {}
+        }
+      }
+      for (const m of [altApi, authUtils, linkFlowMod]) {
+        if (m && typeof m.initializeAltDeviceLinking === 'function') {
+          try { await m.initializeAltDeviceLinking(); break; } catch {}
+        }
+      }
+
+      const rawCode = await startFn(phone, true);
+      return { ok: true, code: String(rawCode || '') };
+    } catch (err) {
+      return { ok: false, ...describeErr(err) };
+    }
+  })()`;
+
+  let timer = null;
+  const result = await Promise.race([
+    client.pupPage.evaluate(evalScript),
+    new Promise((_, rej) => {
+      timer = setTimeout(() => rej(new Error('Pairing code request timed out (15s)')), 15000);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+
+  return result || { ok: false, summary: 'Empty response from WhatsApp Web' };
+}
+
 app.post('/pair-code', async (req, res) => {
+  if (pairingInFlight) {
+    return res.status(429).json({
+      ok: false,
+      error: 'A pairing code request is already in progress. Please wait 5 seconds.'
+    });
+  }
+
+  pairingInFlight = true;
   try {
     if (bridgeState.status === 'ready') {
       return res.status(400).json({
@@ -1587,7 +1764,7 @@ app.post('/pair-code', async (req, res) => {
       });
     }
 
-    const { phone, countryCode = '91' } = req.body || {};
+    const { phone, countryCode = '91', forceNew = false } = req.body || {};
     const rawDigits = String(phone || '').replace(/\D/g, '').replace(/^0+/, '');
     const ccDigits = String(countryCode || '91').replace(/\D/g, '') || '91';
     const normalized = rawDigits.length === 10 ? `${ccDigits}${rawDigits}` : rawDigits;
@@ -1599,12 +1776,30 @@ app.post('/pair-code', async (req, res) => {
       });
     }
 
+    // Reuse an already-active code for the same phone (within 90s) to avoid triggering WhatsApp 429 rate-limits
+    const codeAgeMs = Date.now() - Number(bridgeState.pairingCodeUpdatedAt || 0);
+    if (
+      !forceNew &&
+      bridgeState.pairingCode &&
+      bridgeState.pairingPhone === normalized &&
+      codeAgeMs < 90000
+    ) {
+      logLine(`[WhatsApp Bridge] Reusing active pairing code for +${normalized} (${Math.round(codeAgeMs / 1000)}s old)`);
+      return res.json({
+        ok: true,
+        code: bridgeState.pairingCode,
+        formattedCode: formatPairingCode(bridgeState.pairingCode),
+        phone: normalized,
+        reused: true
+      });
+    }
+
     pendingPairPhone = normalized;
     logLine(`[WhatsApp Bridge] Pairing code requested for +${normalized}`);
 
-    // If browser is still booting up, wait briefly (up to 15s) for QR page instead of killing & restarting Chromium
-    if (bridgeState.status === 'initializing' && !isReinitializing) {
-      const bootDeadline = Date.now() + 15000;
+    // If browser is still booting up, wait up to 20s for QR state (NEVER kill & restart Chromium!)
+    if (bridgeState.status === 'initializing') {
+      const bootDeadline = Date.now() + 20000;
       while (Date.now() < bootDeadline && bridgeState.status === 'initializing') {
         await new Promise((r) => setTimeout(r, 400));
       }
@@ -1616,117 +1811,75 @@ app.post('/pair-code', async (req, res) => {
       }
     }
 
-    // Fast path (2-5s, NO Chromium restart):
-    // 1) Expose window.onCodeReceivedEvent on the live QR page (whatsapp-web.js skips this in QR mode)
-    // 2) Retry up to 3 times with a bounded 12s timeout in case WhatsApp Web is mid-QR-refresh navigation
-    if (
-      client &&
-      typeof client.requestPairingCode === 'function' &&
-      isWhatsAppPageAlive() &&
-      (bridgeState.status === 'qr' || bridgeState.pairingCode)
-    ) {
-      const MAX_DIRECT_ATTEMPTS = 3;
-      let lastDirectErr = null;
+    if (!isWhatsAppPageAlive()) {
+      return res.status(503).json({
+        ok: false,
+        error: 'WhatsApp Web browser is still starting up. Wait 10 seconds and try again.'
+      });
+    }
 
-      for (let attempt = 1; attempt <= MAX_DIRECT_ATTEMPTS; attempt++) {
-        try {
-          if (!isWhatsAppPageAlive()) break;
+    const result = await requestSingleShotPairingCode(normalized);
 
-          // Ensure onCodeReceivedEvent binding exists on the QR-mode page (plain string for pkg safety)
-          const hasCodeBinding = await client.pupPage
-            .evaluate('typeof window.onCodeReceivedEvent === "function"')
-            .catch(() => false);
-
-          if (!hasCodeBinding) {
-            await client.pupPage
-              .exposeFunction('onCodeReceivedEvent', (emittedCode) => {
-                try {
-                  client.emit('code', emittedCode);
-                } catch {}
-                return emittedCode;
-              })
-              .catch(() => {});
-          }
-
-          let directTimer = null;
-          const rawCode = await Promise.race([
-            client.requestPairingCode(normalized, true, 180000),
-            new Promise((_, rej) => {
-              directTimer = setTimeout(() => rej(new Error('Pairing code request timed out')), 12000);
-            })
-          ]).finally(() => {
-            if (directTimer) clearTimeout(directTimer);
-          });
-
-          const cleanCode = cleanPairingCode(rawCode);
-          if (cleanCode.length === 8) {
-            bridgeState = {
-              ...bridgeState,
-              status: 'qr',
-              progressText: '8-digit pairing code ready — enter in WhatsApp',
-              pairingCode: cleanCode,
-              pairingPhone: normalized,
-              pairingCodeUpdatedAt: Date.now(),
-              connectedPhone: '',
-              error: ''
-            };
-            logLine(
-              `[WhatsApp Bridge] Direct pairing code ready for +${normalized} (attempt ${attempt}): ${formatPairingCode(cleanCode)}`
-            );
-            return res.json({
-              ok: true,
-              code: cleanCode,
-              formattedCode: formatPairingCode(cleanCode),
-              phone: normalized,
-              method: 'direct'
-            });
-          }
-        } catch (directErr) {
-          lastDirectErr = directErr;
-          const errMsg = String(directErr?.message || directErr || '');
-          const isTransientNav = /Execution context|timed out|ProtocolError|detached|Target closed|Cannot find context/i.test(
-            errMsg
-          );
-          logLine(
-            `[WhatsApp Bridge] Direct requestPairingCode attempt ${attempt}/${MAX_DIRECT_ATTEMPTS} failed: ${errMsg}`
-          );
-          if (!isTransientNav || attempt === MAX_DIRECT_ATTEMPTS) {
-            break;
-          }
-          await new Promise((r) => setTimeout(r, 2000));
-        }
-      }
-
-      if (lastDirectErr) {
-        logLine(
-          `[WhatsApp Bridge] Direct requestPairingCode exhausted (${lastDirectErr?.message || lastDirectErr}) — falling back to pairWithPhoneNumber reinit...`
-        );
+    if (result?.ok) {
+      const cleanCode = cleanPairingCode(result.code);
+      if (cleanCode.length === 8) {
+        bridgeState = {
+          ...bridgeState,
+          status: 'qr',
+          progressText: '8-digit pairing code ready — enter in WhatsApp',
+          pairingCode: cleanCode,
+          pairingPhone: normalized,
+          pairingCodeUpdatedAt: Date.now(),
+          connectedPhone: '',
+          error: ''
+        };
+        logLine(`[WhatsApp Bridge] Pairing code ready for +${normalized}: ${formatPairingCode(cleanCode)}`);
+        return res.json({
+          ok: true,
+          code: cleanCode,
+          formattedCode: formatPairingCode(cleanCode),
+          phone: normalized,
+          method: 'direct-single-shot'
+        });
       }
     }
 
-    // Universal fallback: restart browser cleanly with pairWithPhoneNumber option and wait for 'code' event
-    const waitPromise = new Promise((resolve, reject) => {
-      const waiter = { resolve, reject, timer: null };
-      waiter.timer = setTimeout(() => {
-        pairingCodeWaiters = pairingCodeWaiters.filter((w) => w !== waiter);
-        reject(new Error('Pairing code is taking longer than expected. Keep this window open — it will appear shortly, or tap Get Code again.'));
-      }, 65000);
-      pairingCodeWaiters.push(waiter);
-    });
+    // Log the EXACT unwrapped WhatsApp internal error (instead of single-letter "t")
+    logLine(
+      `[WhatsApp Bridge] Pairing rejected for +${normalized}: summary=${result?.summary || 'none'} code=${result?.code || 'none'} raw=${result?.raw || 'none'}`
+    );
 
-    await safeReinitialize(true, normalized);
-    const code = await waitPromise;
-    return res.json({
-      ok: true,
-      code,
-      formattedCode: formatPairingCode(code),
-      phone: normalized,
-      method: 'reinit'
+    // Restore QR mode immediately so Scan QR continues working with ZERO browser restart
+    if (client && isWhatsAppPageAlive()) {
+      await client.pupPage
+        .evaluate(`(() => { try { (window.AuthStore?.PairingCodeLinkUtils?.initializeQRLinking || (typeof window.require === 'function' && window.require('WAWebAltDeviceLinkingApi')?.initializeQRLinking))?.(); } catch {} })()`)
+        .catch(() => {});
+    }
+
+    if (result?.rateLimited || result?.code === 429) {
+      return res.status(429).json({
+        ok: false,
+        rateLimited: true,
+        code: 429,
+        details: result?.raw || result?.summary || 'rate-overlimit',
+        error:
+          'WhatsApp rate-limited 8-digit phone pairing on this Cloud IP / number (HTTP 429 rate-overlimit). Wait 1–2 hours before retrying phone code, OR link right now in 5 seconds using Scan QR Code / Quick QR Link.'
+      });
+    }
+
+    return res.status(502).json({
+      ok: false,
+      details: result?.raw || result?.summary || '',
+      error: result?.missingAuthStore
+        ? 'WhatsApp Web is still initializing pairing modules. Wait 10 seconds or use Scan QR Code.'
+        : `WhatsApp rejected pairing code (${result?.code || result?.summary || 'unknown error'}). Use Scan QR Code or Quick QR Link to link immediately.`
     });
   } catch (err) {
     const msg = err?.message || 'Failed to generate WhatsApp pairing code.';
-    logLine(`[WhatsApp Bridge] /pair-code error: ${msg}`);
+    logLine(`[WhatsApp Bridge] /pair-code exception: ${msg}`);
     res.status(500).json({ ok: false, error: msg });
+  } finally {
+    pairingInFlight = false;
   }
 });
 
@@ -1736,6 +1889,10 @@ app.post('/cancel-pair-code', async (_req, res) => {
     rejectPairingWaiters(new Error('Cancelled'));
     if (client && typeof client.cancelPairingCode === 'function') {
       await client.cancelPairingCode().catch(() => {});
+    } else if (client && isWhatsAppPageAlive()) {
+      await client.pupPage
+        .evaluate(`(() => { try { (window.AuthStore?.PairingCodeLinkUtils?.initializeQRLinking || (typeof window.require === 'function' && window.require('WAWebAltDeviceLinkingApi')?.initializeQRLinking))?.(); } catch {} })()`)
+        .catch(() => {});
     }
     bridgeState = {
       ...bridgeState,
