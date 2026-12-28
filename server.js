@@ -1602,42 +1602,104 @@ app.post('/pair-code', async (req, res) => {
     pendingPairPhone = normalized;
     logLine(`[WhatsApp Bridge] Pairing code requested for +${normalized}`);
 
-    // Fast path: request pairing code directly on an already-loaded QR client (whatsapp-web.js v1.34.8+)
+    // If browser is still booting up, wait briefly (up to 15s) for QR page instead of killing & restarting Chromium
+    if (bridgeState.status === 'initializing' && !isReinitializing) {
+      const bootDeadline = Date.now() + 15000;
+      while (Date.now() < bootDeadline && bridgeState.status === 'initializing') {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      if (bridgeState.status === 'ready') {
+        return res.status(400).json({
+          ok: false,
+          error: 'WhatsApp is already linked. Unlink first to connect a different number.'
+        });
+      }
+    }
+
+    // Fast path (2-5s, NO Chromium restart):
+    // 1) Expose window.onCodeReceivedEvent on the live QR page (whatsapp-web.js skips this in QR mode)
+    // 2) Retry up to 3 times with a bounded 12s timeout in case WhatsApp Web is mid-QR-refresh navigation
     if (
       client &&
       typeof client.requestPairingCode === 'function' &&
       isWhatsAppPageAlive() &&
       (bridgeState.status === 'qr' || bridgeState.pairingCode)
     ) {
-      try {
-        const rawCode = await Promise.race([
-          client.requestPairingCode(normalized, true, 180000),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('Pairing code request timed out')), 20000))
-        ]);
-        const cleanCode = cleanPairingCode(rawCode);
-        if (cleanCode.length === 8) {
-          bridgeState = {
-            ...bridgeState,
-            status: 'qr',
-            progressText: '8-digit pairing code ready — enter in WhatsApp',
-            pairingCode: cleanCode,
-            pairingPhone: normalized,
-            pairingCodeUpdatedAt: Date.now(),
-            connectedPhone: '',
-            error: ''
-          };
-          logLine(`[WhatsApp Bridge] Direct pairing code ready for +${normalized}: ${formatPairingCode(cleanCode)}`);
-          return res.json({
-            ok: true,
-            code: cleanCode,
-            formattedCode: formatPairingCode(cleanCode),
-            phone: normalized,
-            method: 'direct'
+      const MAX_DIRECT_ATTEMPTS = 3;
+      let lastDirectErr = null;
+
+      for (let attempt = 1; attempt <= MAX_DIRECT_ATTEMPTS; attempt++) {
+        try {
+          if (!isWhatsAppPageAlive()) break;
+
+          // Ensure onCodeReceivedEvent binding exists on the QR-mode page (plain string for pkg safety)
+          const hasCodeBinding = await client.pupPage
+            .evaluate('typeof window.onCodeReceivedEvent === "function"')
+            .catch(() => false);
+
+          if (!hasCodeBinding) {
+            await client.pupPage
+              .exposeFunction('onCodeReceivedEvent', (emittedCode) => {
+                try {
+                  client.emit('code', emittedCode);
+                } catch {}
+                return emittedCode;
+              })
+              .catch(() => {});
+          }
+
+          let directTimer = null;
+          const rawCode = await Promise.race([
+            client.requestPairingCode(normalized, true, 180000),
+            new Promise((_, rej) => {
+              directTimer = setTimeout(() => rej(new Error('Pairing code request timed out')), 12000);
+            })
+          ]).finally(() => {
+            if (directTimer) clearTimeout(directTimer);
           });
+
+          const cleanCode = cleanPairingCode(rawCode);
+          if (cleanCode.length === 8) {
+            bridgeState = {
+              ...bridgeState,
+              status: 'qr',
+              progressText: '8-digit pairing code ready — enter in WhatsApp',
+              pairingCode: cleanCode,
+              pairingPhone: normalized,
+              pairingCodeUpdatedAt: Date.now(),
+              connectedPhone: '',
+              error: ''
+            };
+            logLine(
+              `[WhatsApp Bridge] Direct pairing code ready for +${normalized} (attempt ${attempt}): ${formatPairingCode(cleanCode)}`
+            );
+            return res.json({
+              ok: true,
+              code: cleanCode,
+              formattedCode: formatPairingCode(cleanCode),
+              phone: normalized,
+              method: 'direct'
+            });
+          }
+        } catch (directErr) {
+          lastDirectErr = directErr;
+          const errMsg = String(directErr?.message || directErr || '');
+          const isTransientNav = /Execution context|timed out|ProtocolError|detached|Target closed|Cannot find context/i.test(
+            errMsg
+          );
+          logLine(
+            `[WhatsApp Bridge] Direct requestPairingCode attempt ${attempt}/${MAX_DIRECT_ATTEMPTS} failed: ${errMsg}`
+          );
+          if (!isTransientNav || attempt === MAX_DIRECT_ATTEMPTS) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 2000));
         }
-      } catch (directErr) {
+      }
+
+      if (lastDirectErr) {
         logLine(
-          `[WhatsApp Bridge] Direct requestPairingCode fallback (${directErr?.message || directErr}) — using pairWithPhoneNumber mode...`
+          `[WhatsApp Bridge] Direct requestPairingCode exhausted (${lastDirectErr?.message || lastDirectErr}) — falling back to pairWithPhoneNumber reinit...`
         );
       }
     }
@@ -1648,7 +1710,7 @@ app.post('/pair-code', async (req, res) => {
       waiter.timer = setTimeout(() => {
         pairingCodeWaiters = pairingCodeWaiters.filter((w) => w !== waiter);
         reject(new Error('Pairing code is taking longer than expected. Keep this window open — it will appear shortly, or tap Get Code again.'));
-      }, 45000);
+      }, 65000);
       pairingCodeWaiters.push(waiter);
     });
 
