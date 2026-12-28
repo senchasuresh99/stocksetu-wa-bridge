@@ -87,6 +87,13 @@ app.use(
 );
 app.use(express.json({ limit: '15mb' }));
 
+function isValidBridgeSecret(candidate) {
+  if (!WA_BRIDGE_SECRET || !candidate) return false;
+  const h1 = crypto.createHash('sha256').update(String(candidate)).digest();
+  const h2 = crypto.createHash('sha256').update(WA_BRIDGE_SECRET).digest();
+  return crypto.timingSafeEqual(h1, h2);
+}
+
 // Optional API Secret protection for 24/7 Cloud deployments (set WA_BRIDGE_SECRET env var)
 app.use((req, res, next) => {
   if (!WA_BRIDGE_SECRET) return next();
@@ -97,7 +104,7 @@ app.use((req, res, next) => {
   const authHdr = String(req.headers['authorization'] || '').trim();
   const bearer = authHdr.toLowerCase().startsWith('bearer ') ? authHdr.slice(7).trim() : '';
   const querySecret = String(req.query?.secret || '').trim();
-  if (hdrSecret === WA_BRIDGE_SECRET || bearer === WA_BRIDGE_SECRET || querySecret === WA_BRIDGE_SECRET) {
+  if (isValidBridgeSecret(hdrSecret) || isValidBridgeSecret(bearer) || isValidBridgeSecret(querySecret)) {
     return next();
   }
   return res.status(401).json({ ok: false, error: 'Unauthorized: invalid or missing Cloud Bridge Secret.' });
@@ -658,6 +665,53 @@ function cleanupStaleBrowserLocks(forceKill = false) {
   }
 }
 
+function validateSafeWebhookUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    return { ok: false, error: 'Invalid Webhook URL format.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Webhook URL must use HTTPS.' };
+  }
+  const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return { ok: false, error: 'Webhook URL cannot target local or internal hosts.' };
+  }
+  // Block private, loopback, link-local, and metadata IPv4/IPv6 ranges
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host)) {
+    const parts = host.split('.').map(Number);
+    if (
+      parts.some((n) => n < 0 || n > 255) ||
+      parts[0] === 0 ||
+      parts[0] === 10 ||
+      parts[0] === 127 ||
+      (parts[0] === 169 && parts[1] === 254) ||
+      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+      (parts[0] === 192 && parts[1] === 168) ||
+      (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127)
+    ) {
+      return { ok: false, error: 'Webhook URL cannot target private or link-local IP addresses.' };
+    }
+  } else if (host.includes(':')) {
+    if (
+      host === '::1' ||
+      host === '::' ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80') ||
+      host.startsWith('::ffff:127.') ||
+      host.startsWith('::ffff:10.') ||
+      host.startsWith('::ffff:169.254.') ||
+      host.startsWith('::ffff:192.168.')
+    ) {
+      return { ok: false, error: 'Webhook URL cannot target private IPv6 addresses.' };
+    }
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
 function sanitizePdfFilename(rawName) {
   const cleaned = String(rawName || 'Invoice.pdf')
     .replace(/[^a-zA-Z0-9._ -]/g, '_')
@@ -834,6 +888,21 @@ async function renderPdfWithTempBrowser(finalHtml, paperSize) {
     });
     tempPage = await tempBrowser.newPage();
     await tempPage.setJavaScriptEnabled(false).catch(() => {});
+    await tempPage.setRequestInterception(true);
+    tempPage.on('request', (req) => {
+      const url = req.url();
+      if (
+        url.startsWith('data:') ||
+        url.startsWith('about:') ||
+        url.startsWith('blob:') ||
+        url.startsWith(`http://127.0.0.1:${PORT}/`) ||
+        url.startsWith(`http://localhost:${PORT}/`)
+      ) {
+        req.continue();
+      } else {
+        req.abort();
+      }
+    });
     await tempPage.setContent(finalHtml, { waitUntil: 'domcontentloaded', timeout: 15000 });
     return Buffer.from(await tempPage.pdf(getPdfOptions(paperSize)));
   } finally {
@@ -1304,9 +1373,9 @@ app.get('/status', (_req, res) => {
 
 // Standalone Quick QR Page (open on any laptop/second phone to link in 5s if WhatsApp rate-limits 8-digit pairing)
 app.get('/qr-page', (req, res) => {
-  const qsSecret = String(req.query?.secret || '').trim();
-  const statusUrl = qsSecret ? `/status?secret=${encodeURIComponent(qsSecret)}` : '/status';
+  const qsSecret = String(req.headers['x-bridge-secret'] || req.query?.secret || '').trim();
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   res.send(`<!doctype html>
 <html lang="en">
 <head>
@@ -1339,29 +1408,56 @@ app.get('/qr-page', (req, res) => {
     </div>
   </div>
   <script>
-    const STATUS_URL = ${JSON.stringify(statusUrl)};
+    const BRIDGE_SECRET = ${JSON.stringify(qsSecret)};
+    if (window.location.search.includes('secret=')) {
+      try { window.history.replaceState({}, document.title, window.location.pathname); } catch {}
+    }
+    function setBoxMessage(box, text, color, bold) {
+      box.replaceChildren();
+      const el = document.createElement('div');
+      el.style.padding = '14px';
+      el.style.color = color;
+      el.style.fontSize = bold ? '15px' : '12px';
+      if (bold) el.style.fontWeight = '800';
+      el.textContent = text;
+      box.appendChild(el);
+      return el;
+    }
     async function poll() {
       try {
-        const r = await fetch(STATUS_URL, { cache: 'no-store' });
+        const headers = BRIDGE_SECRET ? { 'x-bridge-secret': BRIDGE_SECRET } : {};
+        const r = await fetch('/status', { cache: 'no-store', headers });
         const d = await r.json();
         const box = document.getElementById('qrBox');
         const pill = document.getElementById('statusPill');
         if (d.status === 'ready') {
-          box.innerHTML = '<div style="padding:16px;color:#047857;font-weight:800;font-size:15px;">&#10004; Linked!<br/><span style="font-size:12px;font-weight:600;color:#334155;">+' + (d.connectedPhone || '') + '</span></div>';
+          const wrap = setBoxMessage(box, '✔ Linked!', '#047857', true);
+          const br = document.createElement('br');
+          const sub = document.createElement('span');
+          sub.style.fontSize = '12px';
+          sub.style.fontWeight = '600';
+          sub.style.color = '#334155';
+          sub.textContent = '+' + String(d.connectedPhone || '');
+          wrap.appendChild(br);
+          wrap.appendChild(sub);
           pill.className = 'pill';
           pill.textContent = 'Connected — you can close this tab';
-        } else if (d.status === 'qr' && d.qrDataUrl) {
-          box.innerHTML = '<img src="' + d.qrDataUrl + '" alt="WhatsApp QR" />';
+        } else if (d.status === 'qr' && typeof d.qrDataUrl === 'string' && d.qrDataUrl.startsWith('data:image/')) {
+          box.replaceChildren();
+          const img = document.createElement('img');
+          img.src = d.qrDataUrl;
+          img.alt = 'WhatsApp QR';
+          box.appendChild(img);
           pill.className = 'pill';
           pill.textContent = 'QR Ready — Scan Now';
         } else if (d.status === 'error') {
-          box.innerHTML = '<div style="padding:14px;color:#b91c1c;font-size:12px;">' + (d.error || 'Bridge error') + '</div>';
+          setBoxMessage(box, String(d.error || 'Bridge error'), '#b91c1c', false);
           pill.className = 'pill err';
           pill.textContent = 'Bridge Error';
         } else {
-          box.innerHTML = '<div style="padding:14px;color:#475569;font-size:12px;">' + (d.progressText || 'Starting WhatsApp Web...') + '</div>';
+          setBoxMessage(box, String(d.progressText || 'Starting WhatsApp Web...'), '#475569', false);
           pill.className = 'pill warn';
-          pill.textContent = d.progressText || 'Initializing...';
+          pill.textContent = String(d.progressText || 'Initializing...');
         }
       } catch (e) {
         document.getElementById('statusPill').textContent = 'Waiting for bridge...';
@@ -2084,7 +2180,11 @@ app.post('/send-sms-otp', async (req, res) => {
       if (!String(webhookUrl || '').trim()) {
         return res.status(400).json({ ok: false, error: 'Custom Webhook URL is missing' });
       }
-      const r = await fetch(String(webhookUrl).trim(), {
+      const safeWh = validateSafeWebhookUrl(webhookUrl);
+      if (!safeWh.ok) {
+        return res.status(400).json({ ok: false, error: safeWh.error });
+      }
+      const r = await fetch(safeWh.url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
